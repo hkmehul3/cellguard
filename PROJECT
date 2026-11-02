@@ -1,0 +1,17 @@
+# Kubebuilder project file. Lets `kubebuilder create api|webhook` extend this repo.
+domain: cellguard.dev
+layout:
+- go.kubebuilder.io/v4
+projectName: cellguard
+repo: github.com/hkmehul3/cellguard
+resources:
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: cellguard.dev
+  group: cells
+  kind: CellApp
+  path: github.com/hkmehul3/cellguard/api/v1alpha1
+  version: v1alpha1
+version: "3"
