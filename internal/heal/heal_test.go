@@ -1,6 +1,10 @@
 package heal
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/hkmehul3/cellguard/internal/slo"
+)
 
 func ready(img string) PodHealth { return PodHealth{Image: img, Ready: true} }
 func crashing(img string) PodHealth {
@@ -206,5 +210,41 @@ func TestIsFailing(t *testing.T) {
 		if got := IsFailing(c.p, 3); got != c.want {
 			t.Errorf("IsFailing(%+v) = %v, want %v", c.p, got, c.want)
 		}
+	}
+}
+
+func TestDecideSLOGatedCanaryRollback(t *testing.T) {
+	// 1. Pods are Ready on app:v2, but canary telemetry hasn't reached minSamples yet -> stays Progressing
+	o := base()
+	o.SpecImage = "app:v2"
+	o.LastHealthyImage = "app:v1"
+	o.Pods = []PodHealth{ready("app:v2"), ready("app:v2")}
+	o.SLO = &SLOGateObservation{
+		Policy:   slo.DefaultPolicy(),
+		Snapshot: slo.Snapshot{RequestsTotal: 20, ErrorsTotal: 0, P99LatencyMs: 90},
+	}
+	d := Decide(o)
+	if d.Phase != PhaseProgressing || d.Reason != "CanaryEvaluating" || d.Action != ActionNone {
+		t.Fatalf("insufficient data verdict = %+v, want Progressing/CanaryEvaluating", d)
+	}
+
+	// 2. Pods pass TCP readiness, but p99 regresses +50% vs baseline -> auto-rollback & quarantine
+	o.SLO.Snapshot = slo.Snapshot{
+		RequestsTotal:        500,
+		ErrorsTotal:          2,
+		P99LatencyMs:         150,
+		BaselineP99LatencyMs: 100,
+	}
+	d = Decide(o)
+	if d.Action != ActionRollback || d.Reason != "SLORollback" || d.ServingImage != "app:v1" || d.QuarantinedImage != "app:v2" {
+		t.Fatalf("SLO breach decision = %+v, want SLORollback to app:v1 quarantining app:v2", d)
+	}
+
+	// 3. Subsequent reconciles settle cleanly on RolledBack without oscillating
+	o.QuarantinedImage = d.QuarantinedImage
+	o.Pods = []PodHealth{ready("app:v1"), ready("app:v1")}
+	settled := Decide(o)
+	if settled.Phase != PhaseRolledBack || settled.Action != ActionNone || settled.ServingImage != "app:v1" {
+		t.Fatalf("post-SLO-rollback settled = %+v, want stable RolledBack on app:v1", settled)
 	}
 }

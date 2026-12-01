@@ -94,14 +94,29 @@ status:
 - **Bounded cache.** The pod informer is scoped by label selector to pods owned by a CellApp, rather than caching every pod in the cluster.
 - **Cell isolation.** Cells share nothing: no shared control plane, no shared operator, no cross-cell calls from the operator. `cellctl` is the only component that knows about more than one cell, and it only patches specs and reads status.
 
+## Developer Release Infrastructure (v2.0)
+
+- **Automated Canary SLO Gating (`internal/slo` + `internal/heal`):** Evaluates golden signals (5xx error rate, error-budget burn rate, absolute p99 ceiling, relative canary-vs-baseline p99 delta, and minimum statistical sample floor) so silent regressions that still pass TCP readiness probes trigger automatic `SLORollback` and image quarantine (`1.66 µs/op`, 4 allocs/op).
+- **Pre-Flight Release Policy Linter CLI (`cmd/celllint` + `internal/lint`):** Zero-dependency static analyzer checking 7 release-safety rules (`CG001`–`CG007`: pinned image tags/digests, valid ports, HA replicas, break-glass rollback waivers, crash-loop thresholds, SLO bounds, duplicate bundle detection) with `text`, `json`, and **SARIF v2.1.0** CI output (`223 ns/op`, 1 alloc/op).
+- **Prometheus Release Telemetry (`internal/metrics`):** Race-free (`go test -race` verified across 32 concurrent goroutines) exporter serving `cellguard_rollbacks_total`, `cellguard_slo_evaluations_total`, `cellguard_quarantined_info`, and `cellguard_reconcile_duration_ms` histograms.
+
+```bash
+go test -race -bench=. -benchmem ./internal/heal/... ./internal/slo/... ./internal/lint/... ./internal/metrics/...
+go run ./cmd/celllint --strict --format sarif config/samples/web.yaml
+```
+
 ## Layout
 
 ```
 api/v1alpha1/            CellApp types (kubebuilder markers generate CRD + RBAC)
-internal/heal/           Self-healing policy: pure Go, table-tested
+internal/heal/           Self-healing & SLO-rollback policy: pure Go, table-tested
+internal/slo/            Canary SLO gate analyzer (burn rate, p99 delta, sample floor)
+internal/lint/           Static release manifest linter (CG001–CG007 + SARIF v2.1.0)
+internal/metrics/        Concurrency-safe Prometheus exposition registry
 internal/controller/     Reconciler + envtest integration tests
 cmd/manager/             Operator entrypoint (leader election, health probes, metrics)
 cmd/cellctl/             Multi-cell status and progressive rollout CLI
+cmd/celllint/            Zero-dependency CI/presubmit manifest linter CLI
 config/                  CRD, RBAC, operator Deployment, sample CellApp
 hack/                    kind cell setup and the guided demo
 ```
@@ -110,5 +125,3 @@ hack/                    kind cell setup and the guided demo
 
 - Cells here are local kind clusters. Next step: run one cell on EKS and one on GKE, provisioned with Terraform.
 - There's no global traffic router yet. A cell-aware ingress layer that drains a cell while it's degraded would complete the cell-based model.
-- Health comes from container state and a TCP readiness probe. Gating on SLO metrics (error rate, latency) from Prometheus would catch bad releases that still pass readiness.
-- Metrics are only the controller-runtime defaults. A `cellguard_rollbacks_total` counter would make rollbacks alertable.

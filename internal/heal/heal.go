@@ -6,7 +6,11 @@
 // testable as a plain table test.
 package heal
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/hkmehul3/cellguard/internal/slo"
+)
 
 // Phases mirror v1alpha1.Phase. They are duplicated so this package stays
 // dependency-free.
@@ -36,6 +40,14 @@ type PodHealth struct {
 	Waiting  string // app container waiting reason, if any
 }
 
+// SLOGateObservation pairs an SLO policy with the latest canary telemetry.
+// When non-nil, pods passing TCP readiness must also pass the SLO gate before
+// a new image is promoted to Healthy.
+type SLOGateObservation struct {
+	Policy   slo.Policy
+	Snapshot slo.Snapshot
+}
+
 // Observation is everything Decide needs to know about one CellApp.
 type Observation struct {
 	SpecImage        string
@@ -45,6 +57,7 @@ type Observation struct {
 	RestartThreshold int32
 	AutoRollback     bool
 	Pods             []PodHealth
+	SLO              *SLOGateObservation
 }
 
 // Action is a side effect the controller must report.
@@ -143,6 +156,35 @@ func Decide(o Observation) Decision {
 		}
 
 	case d.ReadyReplicas >= o.DesiredReplicas:
+		// If SLO gating is configured on an active (non-quarantined) release,
+		// evaluate golden signals before declaring the release Healthy.
+		if !quarantined && o.SLO != nil {
+			sloRes := slo.Evaluate(o.SLO.Policy, o.SLO.Snapshot)
+			switch sloRes.Verdict {
+			case slo.VerdictFail:
+				if o.AutoRollback && o.LastHealthyImage != "" && o.LastHealthyImage != d.ServingImage {
+					bad := d.ServingImage
+					d.Action = ActionRollback
+					d.QuarantinedImage = bad
+					d.ServingImage = o.LastHealthyImage
+					d.Phase = PhaseRolledBack
+					d.Reason = "SLORollback"
+					d.Message = fmt.Sprintf("%s on %s; rolled back to %s", sloRes.Summary, bad, o.LastHealthyImage)
+					d.ReadyReplicas, d.FailingPods = 0, 0
+					return d
+				}
+				d.Phase = PhaseDegraded
+				d.Reason = "SLOBreached"
+				d.Message = fmt.Sprintf("%s on %s", sloRes.Summary, d.ServingImage)
+				return d
+			case slo.VerdictInsufficientData:
+				d.Phase = PhaseProgressing
+				d.Reason = "CanaryEvaluating"
+				d.Message = fmt.Sprintf("%d/%d replicas ready on %s; %s", d.ReadyReplicas, o.DesiredReplicas, d.ServingImage, sloRes.Summary)
+				return d
+			}
+		}
+
 		d.LastHealthyImage = d.ServingImage
 		if quarantined {
 			d.Phase = PhaseRolledBack
